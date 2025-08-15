@@ -9,7 +9,7 @@ import numpy as np
 import matplotlib.pyplot as plt
 torch.random.manual_seed(19)
 np.random.seed(19)
-from main_Chamboll import *
+from OED_ import *
 
 
 def operator_norm(A, beta, num_iter=10, device='cpu'):
