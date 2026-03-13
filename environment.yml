@@ -1,0 +1,14 @@
+name: bilevel-tomosipo
+channels:
+  - pytorch
+  - conda-forge
+dependencies:
+  - python=3.11
+  - numpy
+  - scipy
+  - matplotlib
+  - pillow
+  - tqdm
+  - pytorch
+  - tomosipo
+  - astra-toolbox

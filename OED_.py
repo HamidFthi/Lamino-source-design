@@ -1,343 +1,256 @@
-import warnings
-import time
 import numpy as np
 import matplotlib.pyplot as plt
-import matplotlib.image as mim
-from math import log10, sqrt
 import torch
 from simplex import proj_simplex_q
-from tomosipo.Operator import Operator as TomosipoProjector
-from tomosipo.torch_support import OperatorFunction, to_autograd
-from functorch import vjp, jvp
-import torch.nn.functional as F
+from scipy.sparse.linalg import lsqr as sp_lsqr, LinearOperator
 import torch.nn as nn
-import math
-
+from pathlib import Path
+from display_angles import plot_beta_circle
+from tqdm import trange
 class OED(nn.Module):
-    def __init__(self, beta, theta, x0, lower_level_obj, upper_level_obj, LL_solver, Lg, jacobian, K, M, eta = 1e-4, rho = 5, tau = 0.5, max_iter = 100, nu = 1.05,  save_postfix="", psnr_log =False) -> None:
+    def __init__(self, beta, lower_level_obj, upper_level_obj, K, M, save_postfix="") -> None:
         super().__init__()
-        self.theta = theta
-        self.x = x0
+        self.lambda_ = 0.01
         self.K = K
         self.M = M
         self.beta = proj_simplex_q(beta, K, flag_stor=True)
         self.lower_level_obj = lower_level_obj
         self.upper_level_obj = upper_level_obj
-        self.LL_jacobian = jacobian
-        self.bta_coeff = 1e-2 #1e-5
-        self.bta_coeff_lambda = 1e-1 #1e-5
-        self.bta_coeff_v = 5e-4
-        self.delta = 1
-        self.epsilon = 1
-        self.LL_iter = 1000# 150
-        self.eta = eta
-        self.rho = rho
-        self.tau = tau
-        self.mu = torch.exp(torch.tensor(-3)) #200
-        self.l2_regularization = torch.tensor(-np.inf)
-        self.max_iter = 500
-        self.LL_solver = LL_solver
-        self.Lg = Lg
-        self.LAinv = 0
-        self.LB = 0
-        self.lip_cal = None
-        self.iter= 0
-        self.ll_calls = 0
-        self.psnr_log = psnr_log
-        self.CG_calls = 0
-        self.fixed_step = True
+        self.bta_coeff = 1e-5 #1e-5
+        self.LL_iter = 50# 150
+        self.max_iter = 1000
         self.save_postfix = save_postfix
-        self.fixed_eps = False
-        self.max_ll_reached = False
-        self.bt_flag = False
-        self.ll_budget = 1e6
-        self.max_bt_loop = 1
-        self.nu = nu
         self.loss = []
-        self.avantage = 0
-        self.state = {
-            "loss": [],
-            "LL_calls": [],
-            "eps": [],
-            "delta": [],
-            "error": [],
-            "step_size": [],
-            "grads": [],
-            "CG_calls": [],
-            "params": [],
-            "beta": [],            
-            "x": None
-        
-        }
-    def call_LL_solver(self, *args, **kwargs):
-        # Call the function passed to the class instance
-        if self.lower_level_obj.regularizer == "non-smooth":
-            return self.lower_level_obj.tv_min3d_solver(*args, **kwargs)
-        if self.lower_level_obj.regularizer == "smooth":
-            return self.lower_level_obj.nag_ls(*args, **kwargs)
-        
-    def jacobian(self, *args, **kwargs):
-        return self.LL_jacobian(self,*args, **kwargs)
-    def jacobiantrans(self, *args, **kwargs):
-        return self.LL_jacobiantrans(self,*args, **kwargs)
-            
-    def grad_upper(self, x_tilda):
-        x_tilda.to('cuda').requires_grad_(True)
-        out = self.upper_level_obj(x_tilda).to('cuda').to(dtype=torch.float)
-        grad = torch.autograd.grad(outputs=out, inputs=x_tilda, grad_outputs=None, create_graph=False, retain_graph=False, only_inputs=True, allow_unused=True)[0]
-        x_tilda.to('cuda').requires_grad_(False)
-        return grad.detach()
+        self._prepare_output_dirs()
 
-    def hessian(self, A, y, x_rec_,d):
-        x_rec_.requires_grad_(True)
-        out = self.lower_level_obj(A, y, x_rec_,self.beta, self.theta, self.l2_regularization)
-        grad_x = torch.autograd.grad(outputs=out, inputs=x_rec_, grad_outputs=None, create_graph=True, retain_graph=True, only_inputs=True, allow_unused=True)[0] #first get grad using autograd
-        hvp = torch.autograd.grad(outputs=grad_x, inputs=x_rec_, grad_outputs=d, create_graph=False, retain_graph=False, only_inputs=True, allow_unused=False)[0]
-        x_rec_.requires_grad_(False)
-        return hvp.detach()
-    
+    def _prepare_output_dirs(self):
+        self.output_root = Path("direct-beta")
+        if self.save_postfix:
+            self.output_root = self.output_root / self.save_postfix
 
-                
+        self.train_output_dir = self.output_root / "train"
+        self.train_recon_dir = self.train_output_dir / "reconstructions"
+        self.train_design_dir = self.train_output_dir / "designs"
+        self.validation_output_dir = self.output_root / "validation"
+        self.validation_design_dir = self.validation_output_dir / "designs"
+        self.validation_recon_dir = self.validation_output_dir / "reconstructions"
 
-    
-    def cg(self, b, x_rec_, tol):
+        for directory in (
+            self.output_root,
+            self.train_output_dir,
+            self.train_recon_dir,
+            self.train_design_dir,
+            self.validation_output_dir,
+            self.validation_design_dir,
+            self.validation_recon_dir,
+        ):
+            directory.mkdir(parents=True, exist_ok=True)
 
-        r = b
-        p = r
-        rsold = (torch.linalg.norm(r)**2).double()
-        solution = torch.zeros(x_rec_.shape, device='cuda')
-        if torch.linalg.norm(r) <= tol:
-            solution = x_rec_.clone().detach()
-        k = 0
 
+    def _plot_training_history(self):
+        if not self.loss_hist and not self.loss:
+            return
+
+        fig, axes = plt.subplots(1, 2, figsize=(12, 4))
+
+        axes[0].plot(self.loss_hist)
+        axes[0].set_title("Training Loss")
+        axes[0].set_xlabel("Step")
+        axes[0].set_ylabel("Loss")
+        axes[0].grid(True, alpha=0.3)
+
+        axes[1].plot(self.loss)
+        axes[1].set_title("Reconstruction MSE")
+        axes[1].set_xlabel("Step")
+        axes[1].set_ylabel("MSE")
+        axes[1].grid(True, alpha=0.3)
+
+        fig.tight_layout()
+        plot_name = self.train_output_dir / "training_history.png"
+        fig.savefig(plot_name, dpi=200)
+        plt.close(fig)
+
+
+    def jacobian(self, x, beta):
         A, y = self.lower_level_obj.update_A_SV(self.beta)
-        while torch.linalg.norm(r) > tol and k < 500:
-            k += 1
-            Ap = self.hessian(A, y, x_rec_,p)
-            alpha = rsold.double() / torch.dot(p.flatten().double(), Ap.flatten().double())
-            solution = solution + alpha * p
-            r = r - alpha * Ap
-            rsnew = torch.linalg.norm(r)**2
-            #print(torch.sqrt(rsnew))
-            if torch.sqrt(rsnew) < tol:
-                self.lower_level_obj.max_eig = None
-                self.lower_level_obj.L = None
-                self.CG_calls += k
-                return solution
-            p = r + (rsnew / rsold) * p
-            rsold = rsnew
-        self.CG_calls += k
-        self.lower_level_obj.max_eig = None
-        self.lower_level_obj.L = None    
-        return solution.detach()   
-         
-    def inexact_gradient(self, x, beta, theta, epsilon, delta):
-            
-        if self.bt_flag:
-            x_tilda = self.x
-        else:
-            x_tilda = self.call_LL_solver(beta, theta[0], theta[1], self.mu * epsilon, self.l2_regularization, self.LL_iter) #self.LL_iter
+        x_residual = x - self.upper_level_obj.x_true
+        # small Tikhonov damping to stabilize the inverse
+        x_ = lsqr_solve(A, beta, x_residual, max_iter=10000, tol=1e-20, x0=None, damp=self.lambda_)     
+        
+        C = torch.zeros(*y.shape, beta.shape[1], device=y.device, dtype=y.dtype)
+        y_residual = y - A(x) 
+        for i in range(beta.shape[1]):
+            C[:, :, :, i] = y_residual[:, i, :].unsqueeze(1)
 
-        v = self.cg(self.grad_upper(x_tilda), x_tilda, self.delta)
-        p = self.jacobian(x_tilda, beta, theta, v.float())
-        p = tuple(-t for t in p)
-        self.x = x_tilda
+        grad = torch.tensordot(C, x_, dims=([0,1,2],[0,1,2]))
 
-        return p[0], p[1]
+        return grad.unsqueeze(0).unsqueeze(2)
 
+    
+    def _save_design_plot(self, beta_tensor, save_path, title):
+        beta_flat = beta_tensor.detach().view(-1)
+        if beta_flat.numel() == 0:
+            return
+        n_large = max(1, min(self.K, beta_flat.numel()))
+        save_path = Path(save_path)
+        save_path.parent.mkdir(parents=True, exist_ok=True)
+        plot_beta_circle(
+            beta_flat.view(1, -1, 1),
+            save_path=str(save_path),
+            title=title,
+            n_large=n_large,
+        )
 
-    def backtrack(self, x, beta, theta, p1, p2 , epsilon, bta_coeff, bta_coeff_lambda, bta_coeff_v, rho, tau, max_iter=10):
-        for i in range(max_iter):
-            p = torch.cat((p1,p2.reshape(1, 2, 1)),dim=1)
-            g_old = self.loss[-1]
-            beta_new = proj_simplex_q( beta - (bta_coeff * rho**i) *(p1),self.K ,flag_stor=True)
-            theta_new0 = theta[0] - (bta_coeff_lambda * rho**i) *(p2[0])
-            theta_new1 = theta[1] #- (bta_coeff_v * rho**i) *(p2[1])
-            theta_new = torch.tensor([theta_new0, theta_new1],device='cuda')
-            x_new = self.call_LL_solver(beta_new, theta_new0, theta_new1, self.mu * epsilon, self.l2_regularization, max_iter = self.LL_iter) #self.LL_iter
-            g = self.upper_level_obj(x_new)
-            if g + torch.linalg.norm(self.grad_upper(x_new))* epsilon + self.Lg * epsilon**2/2 - g_old + torch.linalg.norm(self.grad_upper(x))* epsilon \
-                <= -bta_coeff * rho**i * self.eta*(self.eta) * torch.linalg.norm(p)**2:  #### p1
-                self.avantage = 0
-                if self.psnr_log:
-                    print ('backtrack success', "iter = ", i, "loss = ", g, "psnr = ", psnr(x_new, self.upper_level_obj.x_true))
-                else:
-                    print ('backtrack success', "iter = ", i, "loss = ", g, "theta = ", theta_new)
-                    print(beta_new.view(int(sqrt(self.M)),int(sqrt(self.M))))
-                self.state['step_size'].append(bta_coeff * rho**i)
-                if not self.fixed_step:
-                    self.bta_coeff = bta_coeff * rho**i
-                    self.bta_coeff_lambda = bta_coeff_lambda * rho**i
-                    self.bta_coeff_v = bta_coeff_v * rho**i
+    @staticmethod
+    def _select_snapshot_slice(tensor):
+        if tensor.ndim >= 3:
+            return tensor[tensor.shape[0] // 5]
+        return tensor
+    
+    def _save_training_snapshot(self, iteration, output_tensor, target_tensor, beta_tensor):
+        recon_path = self.train_recon_dir / f"iter_{iteration:06d}.png"
+        output_slice = self._select_snapshot_slice(output_tensor)
+        target_slice = self._select_snapshot_slice(target_tensor)
+        self._save_reconstruction_plot(
+            output_slice,
+            target_slice,
+            recon_path,
+            title=f"Training reconstruction @ iter {iteration}",
+        )
+        if beta_tensor is not None:
+            design_path = self.train_design_dir / f"iter_{iteration:06d}.png"
+            self._save_design_plot(beta_tensor, design_path, f"Design @ iter {iteration}")
 
-                self.loss.append(g.detach().cpu())
-                self.bt_flag = True
-                self.state['LL_calls'].append(self.lower_level_obj.ll_calls)
-                self.state["CG_calls"].append(self.CG_calls)
+    @staticmethod
+    def _to_2d_image(tensor):
+        image = tensor.detach().cpu()
+        while image.ndim > 2:
+            image = image[0]
+        if image.ndim == 1:
+            image = image.unsqueeze(0)
+        return image.numpy()
 
-                return x_new.detach(), beta_new.detach(), theta_new.detach()
-        self.avantage += 1
-        print ('backtrack failed',"loss = ", g , "loss_old = ", g_old, "epsilon = ", epsilon, "delta = ", self.delta, "ll = ", self.lower_level_obj.ll_calls,"avantage = ", self.avantage)
-        self.bt_flag = False
-        self.state['eps'].append(epsilon)
-        self.state['delta'].append(self.delta)
-        #epsilon *= tau
-        if self.fixed_eps:
-            self.loss.append(self.loss[-1])
-            self.state['LL_calls'].append(self.lower_level_obj.ll_calls)
-            self.state["CG_calls"].append(self.CG_calls)
-        return x.detach() , beta.detach(), theta.detach()              
+    def _save_reconstruction_plot(self, output_tensor, target_tensor, save_path, title):
+        save_path = Path(save_path)
+        save_path.parent.mkdir(parents=True, exist_ok=True)
+
+        output_img = self._to_2d_image(output_tensor)
+        target_img = self._to_2d_image(target_tensor)
+        diff_img = output_img - target_img
+
+        fig, axes = plt.subplots(1, 3, figsize=(12, 4))
+        vmin = min(float(np.min(output_img)), float(np.min(target_img)))
+        vmax = max(float(np.max(output_img)), float(np.max(target_img)))
+
+        im0 = axes[0].imshow(target_img, cmap="gray", vmin=vmin, vmax=vmax)
+        axes[0].set_title("Target")
+        axes[0].axis("off")
+        fig.colorbar(im0, ax=axes[0], fraction=0.046, pad=0.04)
+
+        im1 = axes[1].imshow(output_img, cmap="gray", vmin=vmin, vmax=vmax)
+        axes[1].set_title("Reconstruction")
+        axes[1].axis("off")
+        fig.colorbar(im1, ax=axes[1], fraction=0.046, pad=0.04)
+
+        im2 = axes[2].imshow(diff_img, cmap="coolwarm")
+        axes[2].set_title("Difference")
+        axes[2].axis("off")
+        fig.colorbar(im2, ax=axes[2], fraction=0.046, pad=0.04)
+
+        fig.suptitle(title)
+        fig.tight_layout()
+        fig.savefig(save_path, dpi=200)
+        plt.close(fig)
 
 
     def main(self):
-        epsilon = self.epsilon
-        self.loss.append(self.upper_level_obj(self.x))
-        print("Initial loss = ", self.loss[-1])
-        self.state['LL_calls'].append(0)
-        self.state["CG_calls"].append(self.CG_calls)
-        self.state['eps'].append(epsilon)
-        self.state['delta'].append(self.delta)
-        x = self.x.clone().detach()
-
-
-        for i in range(self.max_iter):            
-            print("iter = ", i)
-            if self.max_ll_reached:
-                    break
-            if not self.fixed_eps:
-                for j in range(self.max_bt_loop):
-                    p1, p2 = self.inexact_gradient(self.x.requires_grad_(False), self.beta.requires_grad_(False), self.theta.requires_grad_(False), epsilon, self.delta)
-                    self.x, self.beta, self.theta = self.backtrack(self.x, self.beta, self.theta, p1, p2, epsilon, self.bta_coeff, self.bta_coeff_lambda, self.bta_coeff_v, self.rho, self.tau, max_iter= j + 1)
-                    if self.bt_flag:
-                        epsilon *= self.nu
-                        self.bta_coeff *= 10/9
-                        self.bta_coeff_lambda *= 10/9
-                        self.bta_coeff_v *= 10/9
-                        self.delta *= self.nu
-                        break
-                    if self.max_ll_reached:
-                        break
-                    epsilon = self.tau *epsilon
-                    self.LL_iter = int(self.LL_iter * self.nu)
-                    self.delta = self.tau * self.delta
-                self.epsilon = epsilon
-            else:
-                for j in range(self.max_bt_loop):
-                    p1, p2 = self.inexact_gradient(self.x, self.beta, self.theta, epsilon, self.delta, self.tau)
-                    self.x, self.beta, self.theta = self.backtrack(self.x, self.beta, self.theta, p1, p2, epsilon, self.bta_coeff, self.bta_coeff_lambda, self.bta_coeff_v, self.rho, self.tau, max_iter= j + 10)
-                    if self.bt_flag:
-                        self.bta_coeff *= 10/9
-                        self.bta_coeff_lambda *= 10/9
-                        self.bta_coeff_v *= 10/9
-                        break
-                    if self.max_ll_reached:
-                        break
-            epsilon = self.epsilon
-            self.state['eps'].append(epsilon)
-            self.state['delta'].append(self.delta)
-
-            if self.avantage > 20:
-                self.state['params'] = self.theta
-                self.state['beta'] = self.beta
-                self.state['loss'] = self.loss
-                self.state['x'] = self.x.detach().cpu()
-                torch.save(self.state, f"OED_{self.save_postfix}.pt")
-                return             
-            if i % 5 == 0 and i > 0:
-                self.state['params'] = self.theta
-                self.state['beta'] = self.beta
-                self.state['loss'] = self.loss
-                self.state['x'] = self.x.detach().cpu()
-                torch.save(self.state, f"OED_{self.save_postfix}.pt")
-
+        x_true = self.upper_level_obj.x_true
+        self.loss_hist = []
+        pbar = trange(self.max_iter, leave=False, position=0)
+        for i in pbar:
+            output = self.lower_level_obj(beta=self.beta, lambda_=self.lambda_, num_iterations=self.LL_iter)
+            output = intensity_com(output, x_true)
+            r_bin = (self.beta * (1 - self.beta)).sum(dim=-1).mean()
+            mse= self.upper_level_obj(output)
+            self.loss.append(mse.item())
+            lam = binary_penalty_weight(i, self.max_iter, lambda_max=10)
+            loss = mse + lam * r_bin
+            self.loss_hist.append(loss.item())
+            p_ = self.jacobian(output, self.beta) + lam * (1 - 2 * self.beta)
+            self.beta = proj_simplex_q(self.beta - self.bta_coeff * p_, self.K, True)
+            pbar.set_description(
+                f"mse_loss={mse.item():.6f}"
+            )
+            if i % 5 == 0:
+                self._save_training_snapshot(i, output, x_true, self.beta)
+        self._plot_training_history()
         return 
-   
 
 
     def proj_simplex_q(self, x, q, flag_stor):
-        
-        x = torch.clip(x, min=0.0, max=1.0)
+        return proj_simplex_q(x, q, flag_stor)
 
-        def numerical_derivative(f, x, eps=1e-6):
-            """
-            Numerically approximate the derivative of function f at point x.
-            """
-            x1 = x + eps
-            x2 = x - eps
-            return (f(x1) - f(x2)) / (2 * eps)
+    def jacobian_autodiff(self, x, beta):
+        # Compute d/d beta of MSE(x(beta), x_true) where x(beta) is the LL solver output
+        beta_for_grad = beta.clone().detach().requires_grad_(True)
 
-        def newton_solver(mu_init, x, q, tol=1e-3, max_iter=1000):
-            mu = mu_init
-            
-            f_root = lambda mu: torch.sum(torch.clip(x - mu, 0.0, 1.0)) - q
+        # x_recon = self.call_LL_solver(beta_for_grad, self.lambda_, self.LL_iter)
+        # # x_recon = self.call_LL_solver(beta_for_grad)
+        x_recon = self.lower_level_obj(beta=beta_for_grad, lambda_=self.lambda_, num_iterations=self.LL_iter)
 
-            for _ in range(max_iter):
-                f_val = f_root(mu)
-                f_prime = numerical_derivative(f_root, mu)
-                
-                if f_prime == 0:
-                    print("Derivative is zero. No solution found.")
-                    return None
-                
-                mu_next = mu - f_val / f_prime
-                
-                if torch.abs(mu - mu_next) < tol:
-                    return mu_next
-                
-                mu = mu_next
-            
-            print("Maximum iterations reached. No solution found.")
-            return None
+        mse = self.upper_level_obj(x_recon)
 
-        # Example usage
-        mu_init = torch.tensor(0.02, device='cuda')
-        mu_final = newton_solver(mu_init, x, q)
-
-        x = torch.clip(x-mu_final, min=0.0, max=1.0)        
-
-        return x
+        grad_beta = torch.autograd.grad(mse, beta_for_grad, retain_graph=False, create_graph=False, allow_unused=True)[0]
+        if grad_beta is None:
+            grad_beta = torch.zeros_like(beta_for_grad)
+        return grad_beta.detach()
 
 
 
+def binary_penalty_weight(step, total_steps, lambda_max):
+    t0 = 0.4 * total_steps
+    t1 = 0.8 * total_steps
 
-# def make_planar_ct_geometry(phi, theta):
+    if step < t0:
+        return 0.0
+    elif step < t1:
+        return lambda_max * (step - t0) / (t1 - t0)
+    else:
+        return lambda_max
 
-#     #pg = ts.cone_vec(shape = (100,100), src_pos = (source_point[2],source_point[1],source_point[0]), det_pos = (detector_center[2], detector_center[1], detector_center[0]), det_v = (-0.01 *np.cos(phi), 0.01 *np.sin(phi), 0), det_u = (0, 0, 0.01)) 
-#     vg = ts.volume(shape=vol_shape, pos=(0,0,0), size=vol_size)
-#     pg = ts.cone(angles=np.zeros(1), shape=[100, 100], size=[1, 1], src_det_dist=src_to_det, src_orig_dist=src_to_det)
-#     rot_phi = ts.rotate(pos=(0, 0, 0), axis=[0, 0, 1], angles=phi)
-#     rot_theta = ts.rotate(pos=0, axis=[0, 1, 0], angles=theta)
-#     vg = rot_phi * rot_theta * vg.to_vec()
-#     return vg, pg
+def lsqr_solve(A, beta, y_, max_iter=200, tol=1e-6, x0=None, damp=0.0):
+    """
+    Solve min_x || M x - y_ ||_2 using SciPy's LSQR, where M x = A.T(beta * x).
+    Supports Tikhonov damping via 'damp'.
+    """
 
+    device = y_.device
+    dtype = y_.dtype
 
+    # Build LinearOperator for M and M^T in numpy space
+    out_shape = A.range_shape  # x lives in range space of A (tuple)
+    in_shape = A.domain_shape  # y_ lives in domain of M (tuple)
 
+    x_size = int(np.prod(out_shape))
+    y_size = int(np.prod(in_shape))
 
+    def mv(v_np):
+        v_t = torch.from_numpy(v_np).to(device=device, dtype=dtype).view(out_shape)
+        y_t = A.T(beta * v_t)
+        return y_t.detach().cpu().numpy().reshape(-1)
 
+    def rmv(u_np):
+        u_t = torch.from_numpy(u_np).to(device=device, dtype=dtype).view(in_shape)
+        v_t = beta * A(u_t)
+        return v_t.detach().cpu().numpy().reshape(-1)
+
+    M = LinearOperator((y_size, x_size), matvec=mv, rmatvec=rmv)
+
+    y_np = y_.detach().cpu().numpy().reshape(-1)
+    result = sp_lsqr(M, y_np, damp=damp, atol=tol, btol=tol, iter_lim=max_iter)
+    x_np = result[0]
+    x_t = torch.from_numpy(x_np).to(device=device, dtype=dtype).view(out_shape)
+    return x_t
     
-# def ID(beta_p, la, v_s, N):
-  
-#         x_rec_ = rec.tv_min3d(A_grad, y, beta_p, lam=torch.exp(la), v_smoothing=torch.exp(v_s), tol=epsilon)            
-#         w = x_rec_ - x_gt
-
-
-
-
-                       
-#         v = cg(op, w, x_rec_, tol=1e-5, l2_reg=0.01)
-#         # solver = solve_cg()
-#         # v = solver(op, w, ridge=1e-2) #ridge=0.002 also change the smoothing parameter in TV to 1e-16
-#         prox_func1 = lambda beta : rec.tv_min3d_modified(A_grad, y, beta, x_rec_, lam = torch.exp(la), v_smoothing=torch.exp(v_s))
-#         _, (vjp_beta) = torch.autograd.functional.vjp(prox_func1, beta_p, v)
-
-#         prox_func1 = lambda la_ : rec.tv_min3d_modified(A_grad, y, beta_p, x_rec_, lam = torch.exp(la_), v_smoothing=torch.exp(v_s))
-#         _, (vjp_lam) = torch.autograd.functional.vjp(prox_func1, la, v)
-
-#         prox_func1 = lambda v_s_: rec.tv_min3d_modified(A_grad, y, beta_p, x_rec_, lam = torch.exp(la), v_smoothing=torch.exp(v_s_))
-#         _, (vjp_v_s) = torch.autograd.functional.vjp(prox_func1, v_s, v)
-
-#         err = torch.linalg.norm(w)**2/torch.linalg.norm(x_gt)**2
-#         z = 0.5*torch.linalg.norm(x_rec_ - x_gt)**2 
-#         return vjp_beta, vjp_lam, vjp_v_s, z, err
-
-
+def intensity_com(a, b):
+    return a * (a*b).sum()/(a*a).sum()

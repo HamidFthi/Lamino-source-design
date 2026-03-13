@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+*.code-workspace
+
+# Training outputs and local artifacts
+direct-beta/
+experimental_results/
+OED_test.pt
+a.png
+b.png
+optimal_angles.png
